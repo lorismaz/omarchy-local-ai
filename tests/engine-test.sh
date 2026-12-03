@@ -28,6 +28,8 @@ from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, os.environ["ENGINE_ROOT"])
 import agent_local as a
+# Tests describe their machines themselves: none is an Apple Silicon Mac unless it says so.
+a.DEVICE_TREE = str(Path(os.environ["HOME"]) / "no-device-tree")
 import runpy
 bench = SimpleNamespace(**runpy.run_path(str(Path(os.environ["ENGINE_ROOT"]) / "tools/bench")))
 
@@ -224,6 +226,49 @@ check("integrated graphics on xe with no name of its own is named by its device 
 (drm / "devices" / "0000:00:02.0" / "driver").unlink()
 (drm / "devices" / "0000:00:02.0" / "driver").symlink_to(drm / "drivers" / "i915")
 check("integrated graphics on the older i915 driver is no GPU", a.intel_gpus(64, str(drm)) == [])
+
+# An Apple Silicon Mac on Linux: the SoC's GPU on the aurora (or asahi) driver, named by its chip.
+mac = Path(os.environ["HOME"]) / "apple-drm"
+for driver in ("aurora", "asahi", "apple-drm"):
+  (mac / "drivers" / driver).mkdir(parents=True)
+(mac / "devices" / "206400000.gpu").mkdir(parents=True)
+(mac / "devices" / "206400000.gpu" / "driver").symlink_to(mac / "drivers" / "aurora")
+(mac / "renderD128").mkdir()
+(mac / "renderD128" / "device").symlink_to(mac / "devices" / "206400000.gpu")
+(mac / "dt").mkdir()
+(mac / "dt" / "compatible").write_bytes(b"apple,j314s\0apple,t6000\0apple,arm-platform\0")
+(mac / "cmdline").write_text("root=UUID=x rw quiet\n")
+(mac / "params").mkdir()
+def mac_gpus(ram=32, **kw):
+  return a.apple_gpus(ram, str(mac), str(mac / "dt"), kw.get("cmdline", str(mac / "cmdline")), str(mac / "params"))
+gpus = mac_gpus()
+check("an M1 Pro on the aurora driver is one unified apple-m1-pro GPU holding the driver's half of RAM",
+      [(g["vendor"], g["family"], g["unified"], g["memory_gib"], g["render_node"]) for g in gpus] == [("apple", "apple-m1-pro", True, 16, "/dev/dri/renderD128")])
+check("a runtime for the apple vendor runs on it", a.runtime_supports(dict(runtime, gpus=["apple"]), gpus[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), gpus[0]))
+(mac / "cmdline").write_text("root=UUID=x aurora.mem_limit_pct=75 quiet\n")
+check("a raised device limit alone keeps each process at half of RAM", mac_gpus()[0]["memory_gib"] == 16)
+(mac / "cmdline").write_text("root=UUID=x aurora.mem_limit_pct=75 aurora.client_mem_limit_pct=0 quiet\n")
+check("with no per-process limit a process may have the device limit", mac_gpus()[0]["memory_gib"] == 24)
+(mac / "params" / "aurora" / "parameters").mkdir(parents=True)
+(mac / "params" / "aurora" / "parameters" / "client_mem_limit_pct").write_text("60\n")
+check("the module's own parameters win over the command line", mac_gpus()[0]["memory_gib"] == 19.2)
+(mac / "devices" / "206400000.gpu" / "driver").unlink()
+(mac / "devices" / "206400000.gpu" / "driver").symlink_to(mac / "drivers" / "asahi")
+check("the asahi driver of other kernels is the same GPU", [g["family"] for g in mac_gpus()] == ["apple-m1-pro"])
+for chip, family in (("t8103", "apple-m1"), ("t6001", "apple-m1-max"), ("t8112", "apple-m2"), ("t6021", "apple-m2-max"), ("t6040", "apple-m4-pro"), ("t8999", "apple-t8999")):
+  (mac / "dt" / "compatible").write_bytes(b"apple,j000\0apple," + chip.encode() + b"\0apple,arm-platform\0")
+  check(f"apple,{chip} is {family}", [g["family"] for g in mac_gpus()] == [family])
+(mac / "devices" / "206400000.gpu" / "driver").unlink()
+(mac / "devices" / "206400000.gpu" / "driver").symlink_to(mac / "drivers" / "apple-drm")
+check("a render node on any other driver is no Apple GPU", mac_gpus() == [])
+(mac / "dt" / "compatible").write_bytes(b"qcom,x1e80100\0")
+check("a machine whose device tree names no Apple chip has no Apple GPU", mac_gpus() == [])
+fdinfo = Path(os.environ["HOME"]) / "apple-proc"
+for pid, fd, driver, client, total in (("10", "4", "aurora", "1", "512 MiB"), ("10", "5", "aurora", "1", "512 MiB"),
+                                       ("11", "3", "aurora", "2", "1 GiB"), ("12", "3", "amdgpu", "3", "4 GiB")):
+  (fdinfo / pid / "fdinfo").mkdir(parents=True, exist_ok=True)
+  (fdinfo / pid / "fdinfo" / fd).write_text(f"pos:\t0\ndrm-driver:\t{driver}\ndrm-client-id:\t{client}\ndrm-total-system:\t{total}\n")
+check("what the desktop has the Apple GPU hold counts each client once, on its driver only", a.apple_gpu_used_bytes(str(fdinfo)) == int(1.5 * 2**30))
 
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
 # compute-capable APUs and discrete AMD cards remain.

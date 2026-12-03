@@ -134,7 +134,22 @@ MIN_AMD_UNIFIED_CU = 8
 # named by PCI device id keep that name; any other is intel-xe-<device id>.
 INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20b": "intel-arc-b580"}
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
-VENDORS = ("amd", "intel", "nvidia")
+VENDORS = ("amd", "intel", "nvidia", "apple")
+# An Apple Silicon Mac on Linux: the SoC's GPU is one render node, driven by the kernel driver
+# Omarchy's Mac kernel names `aurora` (7.3) and other kernels `asahi`, with Mesa's Honeykrisp
+# for Vulkan. The family names the SoC, from the device tree's `apple,t<id>` compatible string.
+APPLE_GPU_DRIVERS = ("aurora", "asahi")
+APPLE_CHIPS = {
+  "t8103": "apple-m1", "t6000": "apple-m1-pro", "t6001": "apple-m1-max", "t6002": "apple-m1-ultra",
+  "t8112": "apple-m2", "t6020": "apple-m2-pro", "t6021": "apple-m2-max", "t6022": "apple-m2-ultra",
+  "t8122": "apple-m3", "t6030": "apple-m3-pro", "t6031": "apple-m3-max", "t6034": "apple-m3-max",
+  "t8132": "apple-m4", "t6040": "apple-m4-pro", "t6041": "apple-m4-max",
+}
+# The share of RAM the kernel driver lets the GPU allocate, device-wide and per process, unless
+# the kernel command line sets <driver>.mem_limit_pct / client_mem_limit_pct; Honeykrisp's own
+# heap is the same half of RAM unless HK_SYSMEM raises it, which the engine passes to match.
+APPLE_GPU_MEMORY_PCT = 50
+DEVICE_TREE = "/proc/device-tree"
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
 # (half of RAM unless raised) caps what the driver may map of it.
 INTEL_MEMORY_SHARE = 0.75
@@ -481,6 +496,93 @@ def intel_gpus(ram_gib, drm_root="/sys/class/drm"):
   return gpus
 
 
+def apple_chip(dt_root=None):
+  """The Apple SoC's chip id (t6000 and friends) from the device tree's compatible strings,
+  or "" on any other machine."""
+  for token in _read(os.path.join(dt_root or DEVICE_TREE, "compatible")).split("\0"):
+    match = re.fullmatch(r"apple,(t[68]\d{3})", token.strip())
+    if match:
+      return match.group(1)
+  return ""
+
+
+def apple_gpu_memory_pct(driver, cmdline="/proc/cmdline", params_root="/sys/module"):
+  """The percent of RAM one process may have the GPU allocate: the driver's per-process limit
+  if set, else its device-wide one, each from the module's parameters or the kernel command
+  line (0 or 100 and above means none), else the driver's default half."""
+  words = _read(cmdline).split()
+
+  def param(name):
+    value = _read(os.path.join(params_root, driver, "parameters", name)).strip()
+    if not value.isdigit():
+      value = next((word.split("=", 1)[1] for word in reversed(words) if word.startswith(f"{driver}.{name}=")), "")
+    return int(value) if value.isdigit() else None
+
+  device = param("mem_limit_pct")
+  device = APPLE_GPU_MEMORY_PCT if device is None else (100 if device == 0 or device >= 100 else device)
+  client = param("client_mem_limit_pct")
+  if client is None:
+    client = APPLE_GPU_MEMORY_PCT
+  return device if client == 0 or client >= 100 else min(device, client)
+
+
+def apple_gpus(ram_gib, drm_root="/sys/class/drm", dt_root=None, cmdline="/proc/cmdline", params_root="/sys/module"):
+  """The Apple Silicon GPU on Linux: one render node on the aurora or asahi driver, unified
+  memory, Vulkan through Honeykrisp. macOS hosts and their Podman VM have no such node."""
+  chip = apple_chip(dt_root)
+  if not chip:
+    return []
+  try:
+    renders = sorted(name for name in os.listdir(drm_root) if name.startswith("renderD"))
+  except OSError:
+    return []
+  for render in renders:
+    device = os.path.join(drm_root, render, "device")
+    driver = os.path.basename(os.path.realpath(os.path.join(device, "driver")))
+    if driver not in APPLE_GPU_DRIVERS:
+      continue
+    memory = round(ram_gib * apple_gpu_memory_pct(driver, cmdline, params_root) / 100, 2)
+    return [{
+      "vendor": "apple",
+      "family": APPLE_CHIPS.get(chip, f"apple-{chip}"),
+      "chip": chip,
+      "driver": driver,
+      "render_node": f"/dev/dri/{render}",
+      "vram_gib": 0,
+      "gtt_gib": 0,
+      "unified": True,
+      "memory_gib": memory,
+      "max_memory_gib": memory,
+      "sysfs": "",
+    }]
+  return []
+
+
+def apple_gpu_used_bytes(proc="/proc"):
+  """What every process on the machine has the Apple GPU hold, from each GPU client's
+  drm-total-system in fdinfo, counted once per client: the desktop's share of the
+  device-wide limit too."""
+  clients = {}
+  try:
+    pids = [pid for pid in os.listdir(proc) if pid.isdigit()]
+  except OSError:
+    return 0
+  for pid in pids:
+    try:
+      names = os.listdir(os.path.join(proc, pid, "fdinfo"))
+    except OSError:
+      continue
+    for name in names:
+      fields = {}
+      for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
+        key, _, value = line.partition(":")
+        fields[key] = value.strip()
+      total = fields.get("drm-total-system", "").split()
+      if fields.get("drm-driver") in APPLE_GPU_DRIVERS and fields.get("drm-client-id") and total and total[0].isdigit():
+        clients[fields["drm-client-id"]] = int(total[0]) * {"KiB": 1024, "MiB": 2**20, "GiB": 2**30}.get(total[1] if len(total) > 1 else "", 1)
+  return sum(clients.values())
+
+
 def vram_class(vram_gib):
   for size in VRAM_CLASSES:
     if vram_gib <= size + 0.5:
@@ -634,6 +736,9 @@ def gpu_short_error(variant, gpu):
     return LocalError(f"the GPU addresses {gpu['memory_gib']:.1f} GiB and the model needs {variant['peak_gpu_gib']:g}, until a reboot raises its memory limit",
                       short=REBOOT_FOR_GPU_MEMORY)
   hint = "; omarchy models use raises its memory limit" if variant["peak_gpu_gib"] <= gpu.get("max_memory_gib", gpu["memory_gib"]) else ""
+  if gpu["vendor"] == "apple":
+    hint = (f"; the {gpu.get('driver', 'aurora')} driver lets the GPU allocate a share of RAM that "
+            f"{gpu.get('driver', 'aurora')}.mem_limit_pct and {gpu.get('driver', 'aurora')}.client_mem_limit_pct on the kernel command line raise")
   return LocalError(f"the GPU addresses {gpu['memory_gib']:.1f} GiB and the model needs {variant['peak_gpu_gib']:g}{hint}", short=GPU_TOO_SMALL)
 
 
@@ -683,6 +788,7 @@ def machine_profile():
   for gpu in intel_gpus(ram):
     gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram)
     gpus.append(gpu)
+  gpus.extend(apple_gpus(ram))
   if platform in NVIDIA_UNIFIED_FAMILIES:
     gpus.append({"vendor": "nvidia", "family": NVIDIA_UNIFIED_FAMILIES[platform], "render_node": "", "vram_gib": 0, "gtt_gib": 0, "unified": True, "memory_gib": round(ram, 2), "sysfs": ""})
   else:
@@ -2561,6 +2667,9 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
   if "env" in key_mapping:
     lines.append(f"Secret={SECRET},type=env,target={key_mapping['env']}")
   lines += device_lines(runtime, gpu)
+  if gpu.get("vendor") == "apple":
+    # Honeykrisp offers half of RAM unless told otherwise: match what the kernel allows.
+    env = dict(env, HK_SYSMEM=str(int(gpu["memory_gib"] * 2**30)))
   if run.get("group_add") == "keep-groups":
     lines.append("GroupAdd=keep-groups")
   if run.get("memlock") == "unlimited":
@@ -3277,6 +3386,9 @@ def free_memory(gpu):
       gpu_free = gib(vram[0] - vram[1])
   elif gpu["vendor"] == "intel":
     gpu_free = gpu["memory_gib"] - gib(mem.get("GPUActive", 0))
+  elif gpu["vendor"] == "apple":
+    # The driver's limit is device-wide: what the desktop's GPU clients hold counts against it.
+    gpu_free = max(0.0, gpu["memory_gib"] - gib(apple_gpu_used_bytes()))
   elif gpu["vendor"] == "nvidia" and not gpu.get("unified"):
     lines = _nvidia_smi("memory.free", gpu.get("nvidia_uuid") or gpu.get("nvidia_index"))
     if lines:
