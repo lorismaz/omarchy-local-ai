@@ -1,0 +1,17 @@
+image = "localhost/llamacpp-inkling2-apple@sha256:818657102ecd69622b929156f2bd074c821ac1da35bf5554d0c5f221c1b25c90"
+publisher = "Omacom (built from images/llamacpp-inkling2-apple: ggml-org/llama.cpp b12817 with Inkling 2 Vulkan patches, and Honeykrisp from omacom/mesa a47a8a67)"
+reviewer = "lorismaz (Claude Code)"
+date = "2026-12-03"
+version = "llama.cpp b12817 (15fcfc7357f8de73671d39e7d8c594e1beb3052d) + Inkling 2 Vulkan patches; Mesa omacom/mesa a47a8a6766b021920767e8b328a53d2c9e0558d3 (Honeykrisp only)"
+source = "open (MIT), https://github.com/ggml-org/llama.cpp and https://github.com/omacom/mesa; image recipe images/llamacpp-inkling2-apple/Containerfile"
+license_url = "https://raw.githubusercontent.com/ggml-org/llama.cpp/15fcfc7357f8de73671d39e7d8c594e1beb3052d/LICENSE"
+license_sha256 = "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+checked = [
+  "license: llama.cpp is MIT (the LICENSE at 15fcfc73 hashes as above); ggml is MIT; Mesa's Honeykrisp is MIT; vendored third-party code keeps its notices; the texts ship in /usr/share/licenses/src (llama.cpp) and /usr/share/licenses/mesa, Debian's copyright files for the Vulkan loader, curl, busybox and libgomp in /usr/share/licenses",
+  "build: images/llamacpp-inkling2-apple/Containerfile builds ggml-org/llama.cpp at 15fcfc7357f8de73671d39e7d8c594e1beb3052d with the same two Vulkan patches as images/llamacpp-inkling2, and Mesa's Honeykrisp Vulkan driver alone (no GL, no window systems, no layers) from omacom/mesa at a47a8a6766b021920767e8b328a53d2c9e0558d3, the commit omarchy-pkgs' mesa-aurora pins, on docker.io/library/debian@sha256:5f7804931eafcc35b5b18ed000c1858c88a5773ff78e1316e6bb6d10d0615fa0 (trixie, arm64); LLVM only precompiles Asahi's CL shaders at build time and the driver doesn't link it; Vulkan and the CPU backends only, built without OpenSSL so the server has no HTTPS client; the runtime stage is FROM scratch with the server, the driver, the loader, curl, static busybox and their exact shared libraries (132 MB)",
+  "behavior: loads the model, DFlash2 drafter, and vision projector from local paths under the engine's read-only /models mount; the image carries no model weights; the runtime starts it with --offline and --no-webui and reserves the download, built-in tools, agent, MCP, RPC and web UI flags",
+  "acceptance (2026-12-03): lists the GPU as Vulkan0: Apple M1 Pro (G13S C0) on a 32 GB MacBook Pro M1 Pro, Omarchy, linux-aurora 7.3.0-6 (aurora driver), and serves Inkling 2 Mini Q4_0 + DFlash2 Q4_K_M on it through omarchy-local-ai use with a read-only root (writing to / fails), all capabilities dropped (CapEff 0), no-new-privileges and only the render node; loads in 13 s",
+  "acceptance (2026-12-03): outbound connections from the container fail (curl exit 6)",
+  "acceptance (2026-12-03): rejects requests without the key or with a wrong key (401) and serves them with it (200) on /v1/models; /health is open by design (200) and says only whether the model has loaded",
+  "acceptance (2026-12-03): stops on SIGTERM in 0.6 s",
+]

@@ -1,0 +1,52 @@
+recipe = "inkling-2-mini-llamacpp-apple"
+measured_at = "2026-12-03"
+image = "localhost/llamacpp-inkling2-apple@sha256:818657102ecd69622b929156f2bd074c821ac1da35bf5554d0c5f221c1b25c90"
+ctx = 49152
+load_seconds = 13.0
+fileset = "09acc9344cc3ecf4"
+method = "tools/bench: 2 warmups (a 128-token reply, a ~4K-token prompt from the corpus tail), then a short prompt, a ~32K-token prompt from bench/context.txt and a code-copying edit of bench/edit.py.txt, temperature 0, enable_thinking false, 512 tokens out, streamed"
+
+[machine]
+platform = "aarch64-apple"
+gpu = "apple-m1-pro"
+ram_class = 32
+system = "Apple Inc. MacBook Pro (14-inch, M1 Pro)"
+kernel = "7.3.0-6-1-ARCH"
+cpu = "Apple M1 Pro"
+
+[memory]
+observed_at_load_gib = 18.4
+min_available_during_bench_gib = 0.2
+total_gib = 30.9
+
+[short]
+prompt_tokens = 46
+completion_tokens = 512
+ttft_s = 1.54
+prefill_tok_s = 30.0
+decode_tok_s = 18.3
+total_s = 29.5
+
+[long]
+prompt_tokens = 38587
+completion_tokens = 512
+ttft_s = 509.67
+prefill_tok_s = 75.7
+decode_tok_s = 14.7
+total_s = 544.33
+
+[edit]
+prompt_tokens = 2891
+completion_tokens = 512
+ttft_s = 26.5
+prefill_tok_s = 109.1
+decode_tok_s = 19.0
+total_s = 53.37
+
+[[artifacts]]
+repo = "bartowski/Inkling-2-Mini-GGUF"
+revision = "ad66863fd3b7f3236c0b7a0862412c9e00f78a6e"
+
+[[artifacts]]
+repo = "na0x2c6/Inkling-2-Mini-DFlash2-GGUF"
+revision = "e12c9c89cf07a2e063a7a95cc753165c662976d1"
