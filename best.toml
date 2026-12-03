@@ -99,6 +99,14 @@ gpu = "amd-strix-point"
 ram_class = 64
 videos = ["minimax-h3-sdcpp"]
 
+# On a 32 GB Apple Silicon Mac (M1 Pro measured), Inkling 2 Mini's Q4_0 build runs on the GPU
+# through Honeykrisp at 48K context once the kernel lets the GPU allocate 75% of RAM; IQ3_S, which
+# the AMD and Intel machines run, is ~30x slower in the MoE layers on Apple's GPU.
+[[class]]
+gpu = "apple-m1-pro"
+ram_class = 32
+recipes = ["inkling-2-mini-llamacpp-apple"]
+
 # On an RX 9060 XT (16 GB VRAM, 16 GB RAM), every model sits in the card's own VRAM through the
 # same Vulkan images as the APUs: Inkling 2 Mini's IQ3_S build at 64K context with a q8_0 KV cache
 # (14.7 GiB peak, 69 tok/s short decode, 60 tok/s at 38.6K tokens), FLUX.2 Klein 4B (7.2 s an
