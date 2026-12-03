@@ -28,6 +28,8 @@ from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, os.environ["ENGINE_ROOT"])
 import agent_local as a
+# Tests describe their machines themselves: none is an Apple Silicon Mac unless it says so.
+a.DEVICE_TREE = str(Path(os.environ["HOME"]) / "no-device-tree")
 import runpy
 bench = SimpleNamespace(**runpy.run_path(str(Path(os.environ["ENGINE_ROOT"]) / "tools/bench")))
 
@@ -224,6 +226,91 @@ check("integrated graphics on xe with no name of its own is named by its device 
 (drm / "devices" / "0000:00:02.0" / "driver").unlink()
 (drm / "devices" / "0000:00:02.0" / "driver").symlink_to(drm / "drivers" / "i915")
 check("integrated graphics on the older i915 driver is no GPU", a.intel_gpus(64, str(drm)) == [])
+
+# An Apple Silicon Mac on Linux: the SoC's GPU on the aurora (or asahi) driver, named by its chip.
+mac = Path(os.environ["HOME"]) / "apple-drm"
+for driver in ("aurora", "asahi", "apple-drm"):
+  (mac / "drivers" / driver).mkdir(parents=True)
+(mac / "devices" / "206400000.gpu").mkdir(parents=True)
+(mac / "devices" / "206400000.gpu" / "driver").symlink_to(mac / "drivers" / "aurora")
+(mac / "renderD128").mkdir()
+(mac / "renderD128" / "device").symlink_to(mac / "devices" / "206400000.gpu")
+(mac / "dt").mkdir()
+(mac / "dt" / "compatible").write_bytes(b"apple,j314s\0apple,t6000\0apple,arm-platform\0")
+(mac / "cmdline").write_text("root=UUID=x rw quiet\n")
+def mac_gpus(ram=32, **kw):
+  return a.apple_gpus(ram, str(mac), str(mac / "dt"), kw.get("cmdline", str(mac / "cmdline")))
+gpus = mac_gpus()
+check("an M1 Pro on the aurora driver is one unified apple-m1-pro GPU holding the driver's half of RAM",
+      [(g["vendor"], g["family"], g["unified"], g["memory_gib"], g["render_node"]) for g in gpus] == [("apple", "apple-m1-pro", True, 16, "/dev/dri/renderD128")])
+check("a runtime for the apple vendor runs on it", a.runtime_supports(dict(runtime, gpus=["apple"]), gpus[0]) and not a.runtime_supports(dict(runtime, gpus=["amd"]), gpus[0]))
+(mac / "cmdline").write_text("root=UUID=x aurora.mem_limit_pct=75 quiet\n")
+check("a raised device limit alone keeps each process at half of RAM", mac_gpus()[0]["memory_gib"] == 16)
+(mac / "cmdline").write_text("root=UUID=x aurora.mem_limit_pct=75 aurora.client_mem_limit_pct=0 quiet\n")
+check("with no per-process limit a process may have the device limit", mac_gpus()[0]["memory_gib"] == 24)
+(mac / "cmdline").write_text("root=UUID=x aurora.mem_limit_pct=0 aurora.client_mem_limit_pct=0 quiet\n")
+check("with neither limit the GPU may have all of RAM", mac_gpus()[0]["memory_gib"] == 32)
+(mac / "cmdline").write_text("root=UUID=x aurora.client_mem_limit_pct=90 aurora.mem_limit_pct=75 aurora.client_mem_limit_pct=60 quiet\n")
+check("the command line's last mention of a limit is the one the kernel takes", mac_gpus()[0]["memory_gib"] == 19.2)
+check("a limit is rounded down, never past what the kernel allows", mac_gpus(30.93)[0]["memory_gib"] == 18.55 and mac_gpus(30.93)[0]["device_memory_gib"] == 23.19)
+check("the device-wide limit stays apart from the per-process one", (mac_gpus()[0]["memory_gib"], mac_gpus()[0]["device_memory_gib"]) == (19.2, 24))
+apple_m1 = mac_gpus()[0]
+apple_used = [0]
+_apple_used = a.apple_gpu_used_bytes
+a.apple_gpu_used_bytes = lambda proc="/proc": apple_used[0]
+apple_used[0] = 2 * 2**30
+check("with the desktop holding little, a process may have all of its own limit", a.free_memory(apple_m1)[1] == 19.2)
+apple_used[0] = 8 * 2**30
+check("what the desktop holds comes off the device-wide limit, not the process's", a.free_memory(apple_m1)[1] == 16)
+a.apple_gpu_used_bytes = _apple_used
+apple_small = dict(apple_m1, memory_gib=16.0, max_memory_gib=16.0, device_memory_gib=16.0)
+ok, reason = a.fits({"peak_gpu_gib": 18, "peak_ram_gib": 22}, {"ram_gib": 30.9}, apple_small)
+check("a variant past the Apple GPU's limit names the kernel parameters that raise it", not ok and "aurora.mem_limit_pct" in reason and "client_mem_limit_pct" in reason, reason)
+check("a short Apple GPU names them too", "aurora.mem_limit_pct" in str(a.gpu_short_error({"peak_gpu_gib": 18}, apple_small)))
+_drop_in = a.GPU_MEMORY_DROP_IN
+a.GPU_MEMORY_DROP_IN = str(mac / "stale-drop-in")
+(mac / "stale-drop-in").write_text("KERNEL_CMDLINE[default]+=\" ttm.pages_limit=999999999\"\n")
+check("a TTM drop-in left on a Mac never promises a reboot raises its GPU limit", not a.gpu_memory_pending({"peak_gpu_gib": 18}, apple_small))
+a.GPU_MEMORY_DROP_IN = _drop_in
+apple_unit_dir = Path(os.environ["HOME"]) / "apple-unit"
+apple_unit_dir.mkdir()
+_quadlet_path, _render, _write_units = a.quadlet_path, a.render_container, a.write_unit_files
+a.quadlet_path = lambda rid: str(apple_unit_dir / f"{rid}.container")
+a.render_container = lambda rid, recipe, runtime, variant, roles, gpu, fileset: f"HK_SYSMEM={int(gpu['memory_gib'] * 2**30)}\n"
+written = []
+a.write_unit_files = lambda rid, text: written.append(text) or Path(a.quadlet_path(rid)).write_text(text)
+apple_manifest = {"recipe_id": "m", "recipe": {}, "runtime": {}, "image": "i", "variant": {}, "roles": {}, "fileset": "f"}
+Path(a.quadlet_path("m")).write_text(f"HK_SYSMEM={16 * 2**30}\n")
+a.refresh_apple_unit(apple_manifest, apple_small)
+check("an Apple model's unit written at the GPU limit it still has stays as it is", written == [])
+a.refresh_apple_unit(apple_manifest, dict(apple_small, memory_gib=24.0))
+check("start writes an Apple model's unit again once the kernel's GPU limit moved", written == [f"HK_SYSMEM={24 * 2**30}\n"])
+a.refresh_apple_unit(apple_manifest, {"vendor": "amd", "memory_gib": 8.0})
+check("other GPUs' units are left to use", len(written) == 1)
+a.quadlet_path, a.render_container, a.write_unit_files = _quadlet_path, _render, _write_units
+(mac / "devices" / "206400000.gpu" / "driver").unlink()
+(mac / "devices" / "206400000.gpu" / "driver").symlink_to(mac / "drivers" / "asahi")
+check("the asahi driver of other kernels is the same GPU", [g["family"] for g in mac_gpus()] == ["apple-m1-pro"])
+for chip, family in (("t8103", "apple-m1"), ("t6001", "apple-m1-max"), ("t8112", "apple-m2"), ("t6021", "apple-m2-max"), ("t6040", "apple-m4-pro"), ("t8999", "apple-t8999")):
+  (mac / "dt" / "compatible").write_bytes(b"apple,j000\0apple," + chip.encode() + b"\0apple,arm-platform\0")
+  check(f"apple,{chip} is {family}", [g["family"] for g in mac_gpus()] == [family])
+(mac / "devices" / "206400000.gpu" / "driver").unlink()
+(mac / "devices" / "206400000.gpu" / "driver").symlink_to(mac / "drivers" / "apple-drm")
+check("a render node on any other driver is no Apple GPU", mac_gpus() == [])
+(mac / "dt" / "compatible").write_bytes(b"qcom,x1e80100\0")
+check("a machine whose device tree names no Apple chip has no Apple GPU", mac_gpus() == [])
+fdinfo = Path(os.environ["HOME"]) / "apple-proc"
+for pid, fd, driver, client, total in (("10", "4", "aurora", "1", "512 MiB"), ("10", "5", "aurora", "1", "512 MiB"),
+                                       ("11", "3", "aurora", "2", "1 GiB"), ("12", "3", "amdgpu", "3", "4 GiB")):
+  (fdinfo / pid / "fdinfo").mkdir(parents=True, exist_ok=True)
+  (fdinfo / pid / "fdinfo" / fd).write_text(f"pos:\t0\ndrm-driver:\t{driver}\ndrm-client-id:\t{client}\ndrm-total-system:\t{total}\n")
+check("what the desktop has the Apple GPU hold counts each client once, on its driver only", a.apple_gpu_used_bytes(str(fdinfo)) == int(1.5 * 2**30))
+shared_proc = Path(os.environ["HOME"]) / "apple-proc-shared"
+for pid, client, total, shared_size in (("20", "1", "300 MiB", "100 MiB"), ("21", "2", "100 MiB", "100 MiB"), ("22", "3", "50 MiB", "")):
+  (shared_proc / pid / "fdinfo").mkdir(parents=True, exist_ok=True)
+  (shared_proc / pid / "fdinfo" / "3").write_text(f"drm-driver:\taurora\ndrm-client-id:\t{client}\ndrm-total-system:\t{total}\n"
+                                                + (f"drm-shared-system:\t{shared_size}\n" if shared_size else ""))
+check("a buffer two Apple GPU clients share counts once, not in each", a.apple_gpu_used_bytes(str(shared_proc)) == 350 * 2**20)
 
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
 # compute-capable APUs and discrete AMD cards remain.
