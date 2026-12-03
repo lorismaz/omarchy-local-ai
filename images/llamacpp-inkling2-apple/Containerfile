@@ -1,0 +1,117 @@
+# llama.cpp's llama-server for Apple Silicon Macs running Omarchy, built with Vulkan
+# and the same Inkling 2 Vulkan patches as images/llamacpp-inkling2 (PR #32957
+# topk_moe bias and our Vulkan port of #33060's 5 Inkling 2 op fusions), as
+# runtimes/llamacpp-inkling2-apple.toml runs it, published as
+# ghcr.io/omacom/omarchy-local-ai/llamacpp-inkling2-apple.
+# The GPU is driven by Honeykrisp, Mesa's Vulkan driver for Apple GPUs, built from
+# omacom/mesa at the commit Omarchy's vulkan-aurora package pins. That fork opens the
+# kernel driver Omarchy's Mac kernel names "aurora" (7.3) and still accepts "asahi";
+# distribution Mesa doesn't know "aurora" and finds no GPU. arm64 only.
+
+ARG BASE=docker.io/library/debian@sha256:5f7804931eafcc35b5b18ed000c1858c88a5773ff78e1316e6bb6d10d0615fa0
+
+FROM ${BASE} AS build
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential cmake ninja-build git ca-certificates curl \
+      busybox-static pkg-config meson python3-mako python3-yaml python3-packaging python3-ply bison flex \
+      glslc glslang-tools libvulkan-dev libvulkan1 spirv-headers \
+      llvm-19-dev libclang-19-dev clang-19 libclc-19-dev libllvmspirvlib-19-dev spirv-tools \
+      libdrm-dev libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libudev-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# Honeykrisp only: no GL, no window systems, no layers. LLVM precompiles Asahi's CL
+# shaders at build time; the driver itself doesn't link it.
+# omacom/mesa at the commit omarchy-pkgs' mesa-aurora pins (vulkan-aurora 26.3.0-devel).
+ARG MESA=a47a8a6766b021920767e8b328a53d2c9e0558d3
+RUN git init /mesa \
+ && git -C /mesa remote add origin https://github.com/omacom/mesa \
+ && git -C /mesa fetch --depth 1 origin "$MESA" \
+ && git -C /mesa checkout --quiet FETCH_HEAD \
+ && meson setup /mesa-build /mesa --prefix /usr --libdir lib --buildtype release -Db_ndebug=true \
+      -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers=asahi -Dvulkan-layers= \
+      -Dopengl=false -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dgles1=disabled -Dgles2=disabled \
+      -Dllvm=enabled -Dshared-llvm=enabled -Dmesa-clc=auto -Dprecomp-compiler=auto \
+      -Dexpat=enabled -Dzstd=enabled -Dvideo-codecs= -Dlibunwind=disabled -Dvalgrind=disabled \
+      -Dlmsensors=disabled -Dbuild-tests=false \
+ && meson compile -C /mesa-build \
+ && DESTDIR=/mesa-out meson install -C /mesa-build --no-rebuild \
+ && ! ldd /mesa-out/usr/lib/libvulkan_asahi.so | grep -q -i llvm
+
+# llama.cpp's build tag for COMMIT, which names the published image (b12817-<n>).
+ARG BUILD=b12817
+ARG COMMIT=15fcfc7357f8de73671d39e7d8c594e1beb3052d
+COPY patches/ /patches/
+RUN git init /src \
+ && git -C /src remote add origin https://github.com/ggml-org/llama.cpp \
+ && git -C /src fetch --depth 1 origin "$COMMIT" \
+ && git -C /src checkout --quiet FETCH_HEAD \
+ && git -C /src apply /patches/01-pr32957-vulkan-topk-moe.patch \
+ && git -C /src apply /patches/02-vulkan-inkling2-fusions.patch
+# One CPU backend per Arm instruction-set level, picked at start (M1 is armv8.5-a).
+# The backends are loaded from beside the server, in /usr/bin.
+RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF \
+ && cmake --build /build -j"$(nproc)" \
+ && DESTDIR=/out cmake --install /build --strip \
+ && find /out/usr/bin -type f ! -name llama-server ! -name 'libggml-*.so' -delete \
+ && rm -rf /out/usr/lib/cmake /out/usr/lib/pkgconfig \
+ && find /out/usr/lib -maxdepth 1 -type f -name 'libllama-*-impl.so*' ! -name 'libllama-server-impl.so*' -delete
+# The licenses of llama.cpp, ggml, Mesa and the third-party code built in.
+RUN mkdir -p /licenses \
+ && for tree in /src /mesa; do \
+      cd "$tree" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -print \
+        | while read -r file; do install -Dm644 "$file" "/licenses/$(basename "$tree")/${file#./}"; done; \
+    done
+# Stage a minimal runtime rootfs with only Honeykrisp, the Vulkan loader, libgomp, curl,
+# static busybox (sh/ls/grep for health probes and CI), and their exact shared libs.
+RUN set -eu \
+ && mkdir -p /rootfs/usr/bin /rootfs/usr/lib /rootfs/etc /rootfs/tmp \
+             /rootfs/usr/share/vulkan/icd.d /rootfs/usr/share/drirc.d /rootfs/usr/share/licenses \
+ && chmod 1777 /rootfs/tmp \
+ && ln -s usr/bin /rootfs/bin \
+ && ln -s usr/bin /rootfs/sbin \
+ && ln -s usr/lib /rootfs/lib \
+ && printf 'root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:Nobody:/:/bin/false\n' > /rootfs/etc/passwd \
+ && printf 'root:x:0:\nvideo:x:986:\nrender:x:989:\nnobody:x:65534:\n' > /rootfs/etc/group \
+ && printf '127.0.0.1 localhost\n::1 localhost\n' > /rootfs/etc/hosts \
+ && printf 'hosts: files dns\n' > /rootfs/etc/nsswitch.conf \
+ && install -Dm755 /bin/busybox /rootfs/usr/bin/busybox \
+ && for cmd in sh ls grep env; do ln -s busybox "/rootfs/usr/bin/$cmd"; done \
+ && install -Dm755 /usr/bin/curl /rootfs/usr/bin/curl \
+ && cp -a /usr/lib/aarch64-linux-gnu/libvulkan.so.1* /rootfs/usr/lib/ \
+ && install -Dm755 /mesa-out/usr/lib/libvulkan_asahi.so /rootfs/usr/lib/libvulkan_asahi.so \
+ && sed 's#"library_path": "[^"]*"#"library_path": "/usr/lib/libvulkan_asahi.so"#' \
+      /mesa-out/usr/share/vulkan/icd.d/asahi_icd.*.json > /rootfs/usr/share/vulkan/icd.d/asahi_icd.json \
+ && if [ -d /mesa-out/usr/share/drirc.d ]; then cp -a /mesa-out/usr/share/drirc.d/. /rootfs/usr/share/drirc.d/; fi \
+ && LD_LIBRARY_PATH=/out/usr/lib ldd /out/usr/bin/llama-server /out/usr/bin/libggml-*.so /out/usr/lib/*.so* /usr/bin/curl \
+      /usr/lib/aarch64-linux-gnu/libgomp.so.1 /usr/lib/aarch64-linux-gnu/libvulkan.so.1 /mesa-out/usr/lib/libvulkan_asahi.so 2>/dev/null \
+    | awk '/=> \// { print $3 } /^\t\// { print $1 }' | grep -v '^/out/' | sort -u \
+    | while read -r lib; do \
+        real=$(readlink -f "$lib"); \
+        base=$(basename "$lib"); rbase=$(basename "$real"); \
+        [ -e "/rootfs/usr/lib/$rbase" ] || cp -a "$real" "/rootfs/usr/lib/$rbase"; \
+        [ "$base" = "$rbase" ] || [ -L "/rootfs/usr/lib/$base" ] || ln -s "$rbase" "/rootfs/usr/lib/$base"; \
+      done \
+ && cp -a /usr/lib/aarch64-linux-gnu/libgomp.so.1* /rootfs/usr/lib/ \
+ && ld=$(ls /lib/ld-linux-aarch64.so.1) && cp -L "$ld" /rootfs/usr/lib/ld-linux-aarch64.so.1 \
+ && for pkg in libvulkan1 curl busybox-static libgomp1; do \
+      [ -f "/usr/share/doc/$pkg/copyright" ] && install -Dm644 "/usr/share/doc/$pkg/copyright" "/rootfs/usr/share/licenses/$pkg/copyright" || true; \
+    done \
+ && echo /usr/lib > /rootfs/etc/ld.so.conf \
+ && ldconfig -r /rootfs \
+ && find /rootfs -exec touch -h -d @0 {} +
+
+FROM scratch
+COPY --from=build /rootfs/ /
+COPY --from=build /out/usr/bin/ /usr/bin/
+COPY --from=build /out/usr/lib/ /usr/lib/
+COPY --from=build /licenses /usr/share/licenses/
+ENV PATH=/usr/bin:/bin
+# The root is read-only: Mesa has nowhere to keep a shader cache, and says so at every start.
+ENV MESA_SHADER_CACHE_DISABLE=true
+LABEL org.opencontainers.image.source="https://github.com/omacom/omarchy-local-ai"
+LABEL org.opencontainers.image.description="llama.cpp's llama-server with Honeykrisp and the Inkling 2 Vulkan fusions, for Apple Silicon Macs on Omarchy"
+LABEL org.opencontainers.image.licenses="MIT"
+EXPOSE 8080
+CMD ["llama-server", "--host", "0.0.0.0", "--port", "8080"]
