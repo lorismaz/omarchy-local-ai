@@ -570,20 +570,12 @@ def apple_gpus(ram_gib, drm_root="/sys/class/drm", dt_root=None, cmdline="/proc/
 
 
 def apple_gpu_used_bytes(proc="/proc"):
-  """What every process on the machine has the Apple GPU hold, from each GPU client's fdinfo,
-  counted once per client: the desktop's share of the device-wide limit too. A buffer shared
-  between clients (a window's surface, imported by the compositor) is in each one's
-  drm-total-system, so it counts as private memory plus the largest drm-shared-system of any
-  client: each shared buffer once at least, where every client's total would count it twice.
-  Only this user's processes can be read: a GPU client of another user (a greeter left
-  running, say) holds memory this doesn't see."""
-
-  def size(field):
-    words = field.split()
-    if not words or not words[0].isdigit():
-      return None
-    return int(words[0]) * {"KiB": 1024, "MiB": 2**20, "GiB": 2**30}.get(words[1] if len(words) > 1 else "", 1)
-
+  """What every process on the machine has the Apple GPU hold, from each GPU client's
+  drm-total-system in fdinfo, counted once per client: the desktop's share of the device-wide
+  limit too. A buffer two clients share is in each one's total and fdinfo doesn't say which
+  buffer it is, so it counts in both: too much held refuses a start, where too little would let
+  a model start that the driver then can't give its memory. Only this user's processes can be
+  read: a GPU client of another user (a greeter left running, say) holds memory this doesn't see."""
   clients = {}
   try:
     pids = [pid for pid in os.listdir(proc) if pid.isdigit()]
@@ -599,11 +591,10 @@ def apple_gpu_used_bytes(proc="/proc"):
       for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
         key, _, value = line.partition(":")
         fields[key] = value.strip()
-      total = size(fields.get("drm-total-system", ""))
-      if fields.get("drm-driver") in APPLE_GPU_DRIVERS and fields.get("drm-client-id") and total is not None:
-        shared = min(total, size(fields.get("drm-shared-system", "")) or 0)
-        clients[fields["drm-client-id"]] = (total - shared, shared)
-  return sum(private for private, _ in clients.values()) + max((shared for _, shared in clients.values()), default=0)
+      total = fields.get("drm-total-system", "").split()
+      if fields.get("drm-driver") in APPLE_GPU_DRIVERS and fields.get("drm-client-id") and total and total[0].isdigit():
+        clients[fields["drm-client-id"]] = int(total[0]) * {"KiB": 1024, "MiB": 2**20, "GiB": 2**30}.get(total[1] if len(total) > 1 else "", 1)
+  return sum(clients.values())
 
 
 def vram_class(vram_gib):

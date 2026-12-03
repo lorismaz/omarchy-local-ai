@@ -306,11 +306,13 @@ for pid, fd, driver, client, total in (("10", "4", "aurora", "1", "512 MiB"), ("
   (fdinfo / pid / "fdinfo" / fd).write_text(f"pos:\t0\ndrm-driver:\t{driver}\ndrm-client-id:\t{client}\ndrm-total-system:\t{total}\n")
 check("what the desktop has the Apple GPU hold counts each client once, on its driver only", a.apple_gpu_used_bytes(str(fdinfo)) == int(1.5 * 2**30))
 shared_proc = Path(os.environ["HOME"]) / "apple-proc-shared"
-for pid, client, total, shared_size in (("20", "1", "300 MiB", "100 MiB"), ("21", "2", "100 MiB", "100 MiB"), ("22", "3", "50 MiB", "")):
+# Clients 1 and 2 share 2 GiB, clients 3 and 4 another 2 GiB, and client 5 holds 1 GiB alone.
+for pid, client, total, shared_size in (("20", "1", "3 GiB", "2 GiB"), ("21", "2", "2 GiB", "2 GiB"), ("22", "3", "2 GiB", "2 GiB"),
+                                        ("23", "4", "2 GiB", "2 GiB"), ("24", "5", "1 GiB", "")):
   (shared_proc / pid / "fdinfo").mkdir(parents=True, exist_ok=True)
   (shared_proc / pid / "fdinfo" / "3").write_text(f"drm-driver:\taurora\ndrm-client-id:\t{client}\ndrm-total-system:\t{total}\n"
                                                 + (f"drm-shared-system:\t{shared_size}\n" if shared_size else ""))
-check("a buffer two Apple GPU clients share counts once, not in each", a.apple_gpu_used_bytes(str(shared_proc)) == 350 * 2**20)
+check("buffers that groups of Apple GPU clients share are never counted for less than they hold", a.apple_gpu_used_bytes(str(shared_proc)) == 10 * 2**30)
 
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
 # compute-capable APUs and discrete AMD cards remain.
