@@ -71,6 +71,7 @@ REBOOT_FOR_GPU_MEMORY = "Reboot to raise the GPU memory limit"
 GPU_MEMORY_DROP_IN = "/etc/limine-entry-tool.d/amd-gpu-memory.conf"
 TTM_PAGES_LIMIT = "/sys/module/ttm/parameters/pages_limit"
 GPU_TOO_SMALL = "Not enough GPU memory"
+GPU_NOT_USED = "Running without the GPU"
 # What a start reclaims past the model's own need: the kernel keeps its watermarks free.
 RECLAIM_MARGIN_GIB = 2
 # Run as root with the drop-in and the page count. A failed rebuild puts the drop-in back as it
@@ -569,8 +570,8 @@ def apple_gpus(ram_gib, drm_root="/sys/class/drm", dt_root=None, cmdline="/proc/
   return []
 
 
-def apple_gpu_used_bytes(proc="/proc"):
-  """What every process on the machine has the Apple GPU hold, from each GPU client's fdinfo,
+def apple_gpu_used_bytes(proc="/proc", pids=None):
+  """What every process on the machine (or only `pids`) has the Apple GPU hold, from each GPU client's fdinfo,
   counted once per client: the desktop's share of the device-wide limit too. A buffer shared
   between clients (a window's surface, imported by the compositor) is in each one's
   drm-total-system, so it counts as private memory plus the largest drm-shared-system of any
@@ -585,18 +586,19 @@ def apple_gpu_used_bytes(proc="/proc"):
     return int(words[0]) * {"KiB": 1024, "MiB": 2**20, "GiB": 2**30}.get(words[1] if len(words) > 1 else "", 1)
 
   clients = {}
-  try:
-    pids = [pid for pid in os.listdir(proc) if pid.isdigit()]
-  except OSError:
-    return 0
+  if pids is None:
+    try:
+      pids = [pid for pid in os.listdir(proc) if pid.isdigit()]
+    except OSError:
+      return 0
   for pid in pids:
     try:
-      names = os.listdir(os.path.join(proc, pid, "fdinfo"))
+      names = os.listdir(os.path.join(proc, str(pid), "fdinfo"))
     except OSError:
       continue
     for name in names:
       fields = {}
-      for line in _read(os.path.join(proc, pid, "fdinfo", name)).splitlines():
+      for line in _read(os.path.join(proc, str(pid), "fdinfo", name)).splitlines():
         key, _, value = line.partition(":")
         fields[key] = value.strip()
       total = size(fields.get("drm-total-system", ""))
@@ -4578,6 +4580,30 @@ def start_unit(rid):
   return time.time() - started
 
 
+def cgroup_pids(cgroup, cgroup_root="/sys/fs/cgroup"):
+  pids = []
+  for folder, _, files in os.walk(os.path.join(cgroup_root, cgroup.lstrip("/"))):
+    if "cgroup.procs" in files:
+      pids += [pid for pid in _read(os.path.join(folder, "cgroup.procs")).split() if pid.isdigit()]
+  return pids
+
+
+def check_gpu_used(rid, variant, gpu, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+  """A server that finds no Vulkan device loads the model on the CPU and reports healthy, at a
+  fraction of the speed: on an Apple GPU, whose Mesa driver in the image must match the kernel's,
+  a model that should hold GPU memory and holds next to none is refused instead."""
+  if gpu.get("vendor") != "apple" or variant.get("peak_gpu_gib", 0) <= 0:
+    return
+  cgroup = unit_props(rid, "ControlGroup").get("ControlGroup", "")
+  pids = cgroup_pids(cgroup, cgroup_root) if cgroup else []
+  if not pids:
+    return
+  held = gib(apple_gpu_used_bytes(proc, pids))
+  if held < variant["peak_gpu_gib"] / 4:
+    raise LocalError(f"{rid} loaded holding {held:.1f} GiB of GPU memory where it should hold up to {variant['peak_gpu_gib']:g}: "
+                     f"its image's Vulkan driver didn't open the {gpu.get('driver', 'Apple')} GPU, so it would run on the CPU", short=GPU_NOT_USED)
+
+
 def refresh_apple_unit(manifest, gpu):
   """Honeykrisp's heap is set in the unit from the kernel's GPU limit when it was written: once
   the limit changes (the kernel command line and a reboot), start writes the unit again."""
@@ -4614,6 +4640,7 @@ def activate(manifest, recipe, runtime, gpu, key, catalog, profile):
     write_status(catalog, profile, {rid: "activating"}, pending={rid: manifest})
     load_seconds = start_unit(rid)
     post_start_checks(rid, key, runtime)
+    check_gpu_used(rid, manifest["variant"], gpu)
   except (LocalError, subprocess.CalledProcessError) as error:
     stop_unit(rid)
     write_unit_files(rid, previous_text)
@@ -5805,6 +5832,13 @@ def _start(args, catalog, profile):
       write_status(catalog, profile)
       raise
     manifest.pop("unchecked")
+  try:
+    check_gpu_used(rid, manifest["variant"], gpu)
+  except LocalError as error:
+    stop_unit(rid)
+    record_error(rid, error.short)
+    write_status(catalog, profile)
+    raise
   # The unit only reports started once the model is loaded and healthy, so
   # what memory went since the check is what it holds. A setup saved while
   # memory was busy gets its first measurement here; later starts refresh it.

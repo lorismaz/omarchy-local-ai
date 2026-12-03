@@ -311,6 +311,25 @@ for pid, client, total, shared_size in (("20", "1", "300 MiB", "100 MiB"), ("21"
   (shared_proc / pid / "fdinfo" / "3").write_text(f"drm-driver:\taurora\ndrm-client-id:\t{client}\ndrm-total-system:\t{total}\n"
                                                 + (f"drm-shared-system:\t{shared_size}\n" if shared_size else ""))
 check("a buffer two Apple GPU clients share counts once, not in each", a.apple_gpu_used_bytes(str(shared_proc)) == 350 * 2**20)
+check("the Apple GPU memory of some processes only is theirs alone", a.apple_gpu_used_bytes(str(shared_proc), ["22"]) == 50 * 2**20)
+gpu_cgroups = Path(os.environ["HOME"]) / "apple-cgroups"
+(gpu_cgroups / "user.slice" / "m.service" / "libpod-payload").mkdir(parents=True)
+(gpu_cgroups / "user.slice" / "m.service" / "libpod-payload" / "cgroup.procs").write_text("31\n")
+gpu_proc = Path(os.environ["HOME"]) / "apple-proc-model"
+(gpu_proc / "31" / "fdinfo").mkdir(parents=True)
+def model_holds(total):
+  (gpu_proc / "31" / "fdinfo" / "7").write_text(f"drm-driver:\taurora\ndrm-client-id:\t9\ndrm-total-system:\t{total}\n")
+  with patch.object(a, "unit_props", return_value={"ControlGroup": "/user.slice/m.service"}):
+    try:
+      a.check_gpu_used("m", {"peak_gpu_gib": 18}, {"vendor": "apple", "driver": "aurora"}, str(gpu_cgroups), str(gpu_proc))
+    except a.LocalError as error:
+      return error.short
+  return None
+check("an Apple model holding its weights on the GPU passes", model_holds("17 GiB") is None)
+check("an Apple model that loaded holding next to no GPU memory is refused as running on the CPU", model_holds("12 MiB") == a.GPU_NOT_USED)
+with patch.object(a, "unit_props", side_effect=AssertionError("not asked")):
+  check("other GPUs and models that take no GPU memory aren't checked",
+        a.check_gpu_used("m", {"peak_gpu_gib": 18}, {"vendor": "amd"}) is None and a.check_gpu_used("m", {"peak_gpu_gib": 0}, {"vendor": "apple"}) is None)
 
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while
 # compute-capable APUs and discrete AMD cards remain.
