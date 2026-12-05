@@ -1,7 +1,7 @@
 name: Build runtime images
 
 # Builds every images/<name>/ a pull request changes, and on master also publishes it to
-# ghcr.io/omacom/omarchy-local-ai/<name>, tagged with the upstream version its Containerfile pins
+# ghcr.io/lorismaz/omarchy-local-ai/<name>, tagged with the upstream version its Containerfile pins
 # and this workflow's run number. Publishing doesn't change what the catalog runs: the digest in
 # the run's summary still has to be pinned in the runtime, reviewed and measured (README,
 # "Build a runtime image").
@@ -158,7 +158,7 @@ jobs:
             echo "::error file=$file::pin the upstream in ARG BUILD, TF_VERSION, TF_REF or COMMIT, as letters, digits, dots, dashes and underscores"
             exit 1
           fi
-          echo "tag=ghcr.io/omacom/omarchy-local-ai/$NAME:$version-$RUN" >> "$GITHUB_OUTPUT"
+          echo "tag=ghcr.io/lorismaz/omarchy-local-ai/$NAME:$version-$RUN" >> "$GITHUB_OUTPUT"
 
       # Docker format keeps a Containerfile's SHELL in the image, as the GLM build relies on.
       - name: Build
@@ -261,7 +261,7 @@ jobs:
             podman push "$TAG" "docker://$TAG-$ARCH"
           else
             podman push --digestfile digest "$TAG"
-            image="ghcr.io/omacom/omarchy-local-ai/$NAME@$(cat digest)"
+            image="ghcr.io/lorismaz/omarchy-local-ai/$NAME@$(cat digest)"
             {
               echo "Published \`$TAG\`. To run it, pin it in its runtime under \`runtimes/\`, then review and measure it:"
               echo
@@ -297,13 +297,13 @@ jobs:
             [[ -n $version ]] && break
           done
           [[ $version =~ ^[0-9a-f]{40}$ ]] && version=${version:0:8}
-          tag="ghcr.io/omacom/omarchy-local-ai/$NAME:$version-$RUN"
+          tag="ghcr.io/lorismaz/omarchy-local-ai/$NAME:$version-$RUN"
           echo "$TOKEN" | podman login ghcr.io -u "$ACTOR" --password-stdin
           podman manifest create "$tag"
           podman manifest add "$tag" "docker://$tag-amd64"
           podman manifest add "$tag" "docker://$tag-arm64"
           podman manifest push --all --digestfile digest "$tag" "docker://$tag"
-          image="ghcr.io/omacom/omarchy-local-ai/$NAME@$(cat digest)"
+          image="ghcr.io/lorismaz/omarchy-local-ai/$NAME@$(cat digest)"
           {
             echo "Published multi-arch \`$tag\` (amd64 + arm64). To run it, pin it in its runtime under \`runtimes/\`, then review and measure it:"
             echo
